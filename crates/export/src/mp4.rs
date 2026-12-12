@@ -1404,11 +1404,14 @@ impl TemporaryExportOutput {
         let staged =
             Arc::try_unwrap(self).map_err(|_| "Export output is still in use".to_string())?;
         if let Some(previous) = &staged.previous {
-            #[cfg(unix)]
-            staged
-                .restore_permissions()
-                .map_err(|error| error.to_string())?;
             previous.verify(output).map_err(|error| error.to_string())?;
+            #[cfg(unix)]
+            {
+                staged
+                    .restore_permissions()
+                    .map_err(|error| error.to_string())?;
+                previous.verify(output).map_err(|error| error.to_string())?;
+            }
             staged.persist_replace(output)
         } else {
             staged
@@ -2066,11 +2069,18 @@ mod tests {
 
     #[test]
     fn staged_export_rejects_a_changed_destination() {
+        #[cfg(unix)]
+        use std::os::unix::fs::PermissionsExt;
+
         for replaced in [false, true] {
             let directory = tempfile::tempdir().unwrap();
             let output = directory.path().join("previous.mp4");
             std::fs::write(&output, b"previous").unwrap();
+            #[cfg(unix)]
+            std::fs::set_permissions(&output, std::fs::Permissions::from_mode(0o644)).unwrap();
             let stage = TemporaryExportOutput::stage(&output).unwrap();
+            #[cfg(unix)]
+            let staged_file = stage.file.try_clone().unwrap();
             std::fs::write(stage.as_ref(), b"completed").unwrap();
             if replaced {
                 std::fs::rename(&output, directory.path().join("moved.mp4")).unwrap();
@@ -2080,6 +2090,11 @@ mod tests {
             }
             let before = std::fs::read(&output).unwrap();
             assert!(stage.publish(&output).is_err());
+            #[cfg(unix)]
+            assert_eq!(
+                staged_file.metadata().unwrap().permissions().mode() & 0o077,
+                0
+            );
             assert_eq!(std::fs::read(&output).unwrap(), before);
             assert_eq!(
                 std::fs::read_dir(directory.path()).unwrap().count(),
@@ -2134,6 +2149,37 @@ mod tests {
         stage.publish(&output).unwrap();
         assert_eq!(std::fs::read(&output).unwrap(), b"completed");
         assert_eq!(xattr::get(&output, tag).unwrap().unwrap(), b"preserve");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires setfacl and a filesystem with POSIX ACLs"]
+    fn staged_export_preserves_a_masked_linux_access_rule() {
+        use std::os::unix::fs::MetadataExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let output = directory.path().join("previous.mp4");
+        std::fs::write(&output, b"previous").unwrap();
+        let status = std::process::Command::new("setfacl")
+            .args(["-n", "--set=u::rw-,u:65534:rw-,g::r--,m::r--,o::---"])
+            .arg(&output)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let access = || {
+            let acl = xattr::get(&output, "system.posix_acl_access")
+                .unwrap()
+                .unwrap();
+            let mode = std::fs::metadata(&output).unwrap().mode() & 0o777;
+            (acl, mode)
+        };
+        let previous = access();
+        assert_eq!(previous.1, 0o640);
+        let stage = TemporaryExportOutput::stage(&output).unwrap();
+        std::fs::write(stage.as_ref(), b"completed").unwrap();
+        stage.publish(&output).unwrap();
+        assert_eq!(std::fs::read(&output).unwrap(), b"completed");
+        assert_eq!(access(), previous);
     }
 
     #[cfg(unix)]
