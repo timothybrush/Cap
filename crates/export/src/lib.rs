@@ -150,6 +150,13 @@ impl ExporterBuilder {
         self.build_inner(None, false, None).await
     }
 
+    pub async fn build_video_only_with_cancellation(
+        self,
+        cancellation: Arc<AtomicBool>,
+    ) -> Result<ExporterBase, ExporterBuildError> {
+        self.build_inner(Some(cancellation), false, None).await
+    }
+
     pub async fn build_for_mp4(
         self,
         cancellation: Arc<AtomicBool>,
@@ -244,8 +251,9 @@ impl ExporterBuilder {
             .output_path
             .unwrap_or_else(|| recording_meta.output_path());
 
-        let eligible =
-            cancellation.is_some() && ExportAudioRenderer::eligible(&project_config, studio_meta);
+        let eligible = include_audio
+            && cancellation.is_some()
+            && ExportAudioRenderer::eligible(&project_config, studio_meta);
         let PreparedOutput {
             streaming_output,
             stream_audio,
@@ -690,6 +698,24 @@ pub struct ExporterBase {
 }
 
 impl ExporterBase {
+    fn finish_video_output(
+        &self,
+        output: PathBuf,
+        staged: Option<Arc<mp4::TemporaryExportOutput>>,
+    ) -> Result<PathBuf, String> {
+        if self
+            .user_cancellation
+            .as_ref()
+            .is_some_and(|cancel| cancel.load(Ordering::Relaxed))
+        {
+            return Err("Export cancelled".into());
+        }
+        if let Some(staged) = staged {
+            staged.publish(&output)?;
+        }
+        Ok(output)
+    }
+
     /// Makes the MP4 export's video encoder fail after `frames` frames the
     /// way a hardware encoder does at runtime, once, so the software
     /// encoder fallback runs on every machine.

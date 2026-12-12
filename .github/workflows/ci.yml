@@ -313,6 +313,7 @@ jobs:
         run: |
           cargo test --locked -p cap-muxer -p cap-muxer-protocol -p cap-enc-gif -p cap-cursor-info -p cap-verify-expect -p cap-video-decode
           cargo test --locked -p cap-project --tests
+          cargo test --locked -p cap-export --lib staged_export_
 
       - name: Test recording integration targets
         if: ${{ !cancelled() }}
