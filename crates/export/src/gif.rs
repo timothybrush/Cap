@@ -206,10 +206,6 @@ impl GifExportSettings {
         let (encoder, render) = tokio::join!(encoder_thread, render_video_task);
         encoder?;
         render?;
-        if let Some(temporary_output) = temporary_output {
-            temporary_output.publish(&gif_output_path)?;
-        }
-
-        Ok(gif_output_path)
+        base.finish_video_output(gif_output_path, temporary_output)
     }
 }

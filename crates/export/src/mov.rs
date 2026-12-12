@@ -179,11 +179,7 @@ impl MovExportSettings {
         let (encoder_result, render_result) = tokio::join!(encoder_thread, render_video_task);
         encoder_result?;
         render_result?;
-        if let Some(temporary_output) = temporary_output {
-            temporary_output.publish(&mov_output_path)?;
-        }
-
-        Ok(mov_output_path)
+        base.finish_video_output(mov_output_path, temporary_output)
     }
 }
 

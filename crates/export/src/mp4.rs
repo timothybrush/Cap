@@ -1318,17 +1318,8 @@ impl ExporterBase {
     }
 
     fn finish_mp4_output(&mut self, output: PathBuf) -> Result<PathBuf, String> {
-        if self
-            .user_cancellation
-            .as_ref()
-            .is_some_and(|cancel| cancel.load(Ordering::Relaxed))
-        {
-            return Err("Export cancelled".into());
-        }
-        if let Some(staged) = self.staged_output.take() {
-            staged.publish(&output)?;
-        }
-        Ok(output)
+        let staged = self.staged_output.take();
+        self.finish_video_output(output, staged)
     }
 }
 
@@ -1351,7 +1342,16 @@ impl PreviousExport {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error),
         }
-        let file = std::fs::OpenOptions::new().write(true).open(path)?;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        let file = options.open(path)?;
         let metadata = file.metadata()?;
         Ok(Some(Self {
             file: same_file::Handle::from_file(file)?,
@@ -1405,6 +1405,13 @@ impl TemporaryExportOutput {
             Arc::try_unwrap(self).map_err(|_| "Export output is still in use".to_string())?;
         if let Some(previous) = &staged.previous {
             previous.verify(output).map_err(|error| error.to_string())?;
+            #[cfg(unix)]
+            {
+                staged
+                    .restore_permissions()
+                    .map_err(|error| error.to_string())?;
+                previous.verify(output).map_err(|error| error.to_string())?;
+            }
             staged.persist_replace(output)
         } else {
             staged
@@ -1418,7 +1425,7 @@ impl TemporaryExportOutput {
     }
 
     #[cfg(unix)]
-    fn restore_permissions(&self, output: Option<&std::path::Path>) -> std::io::Result<()> {
+    fn restore_permissions(&self) -> std::io::Result<()> {
         use std::os::unix::fs::MetadataExt;
         let path_metadata = std::fs::symlink_metadata(&self.path)?;
         let file_metadata = self.file.metadata()?;
@@ -1428,16 +1435,22 @@ impl TemporaryExportOutput {
         {
             return Err(std::io::Error::other("Export temporary file was replaced"));
         }
-        let existing_permissions = match output {
-            Some(path) => match std::fs::symlink_metadata(path) {
-                Ok(metadata) if metadata.is_file() => Some(metadata.permissions()),
-                Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
-                _ => None,
-            },
-            None => None,
+        let Some(previous) = &self.previous else {
+            return self.file.set_permissions(self.final_permissions.clone());
         };
-        self.file
-            .set_permissions(existing_permissions.unwrap_or_else(|| self.final_permissions.clone()))
+        let original = previous.file.as_file();
+        let metadata = original.metadata()?;
+        if metadata.uid() != file_metadata.uid()
+            || metadata.gid() != file_metadata.gid()
+            || metadata.mode() & 0o7000 != 0
+        {
+            return Err(std::io::Error::other(
+                "Cannot preserve the existing file's ownership or permissions. Choose a new export path.",
+            ));
+        }
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        copy_export_metadata(original, &self.file)?;
+        self.file.set_permissions(metadata.permissions())
     }
 
     pub(crate) fn persist_noclobber(
@@ -1445,7 +1458,7 @@ impl TemporaryExportOutput {
         output: &std::path::Path,
     ) -> Result<(), tempfile::PathPersistError> {
         #[cfg(unix)]
-        if let Err(error) = self.restore_permissions(None) {
+        if let Err(error) = self.restore_permissions() {
             return Err(tempfile::PathPersistError {
                 error,
                 path: self.path,
@@ -1456,9 +1469,6 @@ impl TemporaryExportOutput {
 
     #[cfg(not(windows))]
     fn persist_replace(self, output: &std::path::Path) -> Result<(), String> {
-        #[cfg(unix)]
-        self.restore_permissions(Some(output))
-            .map_err(|error| error.to_string())?;
         self.path.persist(output).map_err(|error| error.to_string())
     }
 
@@ -1469,6 +1479,57 @@ impl TemporaryExportOutput {
         self.path.disable_cleanup(true);
         Ok(())
     }
+}
+
+#[cfg(target_os = "macos")]
+fn copy_export_metadata(original: &std::fs::File, staged: &std::fs::File) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+
+    if unsafe {
+        libc::fcopyfile(
+            original.as_raw_fd(),
+            staged.as_raw_fd(),
+            std::ptr::null_mut(),
+            libc::COPYFILE_ACL | libc::COPYFILE_XATTR,
+        )
+    } != 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn copy_export_metadata(original: &std::fs::File, staged: &std::fs::File) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    use xattr::FileExt;
+
+    const ACL: &str = "system.posix_acl_access";
+    let attributes = match original.list_xattr() {
+        Ok(attributes) => attributes,
+        Err(error) if error.raw_os_error() == Some(libc::ENOTSUP) => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let mut has_acl = false;
+    for name in attributes {
+        let Some(value) = original.get_xattr(&name)? else {
+            return Err(std::io::Error::other(
+                "Export metadata changed while saving",
+            ));
+        };
+        if name == ACL || name.as_bytes().starts_with(b"user.") {
+            has_acl |= name == ACL;
+            staged.set_xattr(&name, &value)?;
+        } else if staged.get_xattr(&name)?.as_ref() != Some(&value) {
+            return Err(std::io::Error::other(
+                "Cannot preserve the existing file's metadata. Choose a new export path.",
+            ));
+        }
+    }
+    if !has_acl && staged.list_xattr()?.any(|name| name == ACL) {
+        staged.remove_xattr(ACL)?;
+    }
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -2008,11 +2069,18 @@ mod tests {
 
     #[test]
     fn staged_export_rejects_a_changed_destination() {
+        #[cfg(unix)]
+        use std::os::unix::fs::PermissionsExt;
+
         for replaced in [false, true] {
             let directory = tempfile::tempdir().unwrap();
             let output = directory.path().join("previous.mp4");
             std::fs::write(&output, b"previous").unwrap();
+            #[cfg(unix)]
+            std::fs::set_permissions(&output, std::fs::Permissions::from_mode(0o644)).unwrap();
             let stage = TemporaryExportOutput::stage(&output).unwrap();
+            #[cfg(unix)]
+            let staged_file = stage.file.try_clone().unwrap();
             std::fs::write(stage.as_ref(), b"completed").unwrap();
             if replaced {
                 std::fs::rename(&output, directory.path().join("moved.mp4")).unwrap();
@@ -2022,12 +2090,116 @@ mod tests {
             }
             let before = std::fs::read(&output).unwrap();
             assert!(stage.publish(&output).is_err());
+            #[cfg(unix)]
+            assert_eq!(
+                staged_file.metadata().unwrap().permissions().mode() & 0o077,
+                0
+            );
             assert_eq!(std::fs::read(&output).unwrap(), before);
             assert_eq!(
                 std::fs::read_dir(directory.path()).unwrap().count(),
                 1 + usize::from(replaced)
             );
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn staged_export_preserves_macos_acl_and_file_tags() {
+        use std::process::Command;
+
+        let directory = tempfile::tempdir().unwrap();
+        let output = directory.path().join("previous.mp4");
+        std::fs::write(&output, b"previous").unwrap();
+        let run = |command: &str, args: &[&str]| {
+            let result = Command::new(command)
+                .args(args)
+                .arg(&output)
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "{result:?}");
+            String::from_utf8(result.stdout).unwrap()
+        };
+        let tag = "com.example.cap.export-test";
+        run("/usr/bin/xattr", &["-w", tag, "preserve"]);
+        run("/bin/chmod", &["+a", "everyone deny execute"]);
+        let stage = TemporaryExportOutput::stage(&output).unwrap();
+        std::fs::write(stage.as_ref(), b"completed").unwrap();
+        stage.publish(&output).unwrap();
+        assert_eq!(std::fs::read(&output).unwrap(), b"completed");
+        assert_eq!(run("/usr/bin/xattr", &["-p", tag]).trim(), "preserve");
+        assert!(run("/bin/ls", &["-le"]).contains("everyone deny execute"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn staged_export_preserves_linux_user_attributes() {
+        let directory = tempfile::tempdir().unwrap();
+        let output = directory.path().join("previous.mp4");
+        std::fs::write(&output, b"previous").unwrap();
+        let tag = "user.cap-export-test";
+        if let Err(error) = xattr::set(&output, tag, b"preserve") {
+            if error.raw_os_error() == Some(libc::ENOTSUP) {
+                return;
+            }
+            panic!("{error}");
+        }
+        let stage = TemporaryExportOutput::stage(&output).unwrap();
+        std::fs::write(stage.as_ref(), b"completed").unwrap();
+        stage.publish(&output).unwrap();
+        assert_eq!(std::fs::read(&output).unwrap(), b"completed");
+        assert_eq!(xattr::get(&output, tag).unwrap().unwrap(), b"preserve");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires setfacl and a filesystem with POSIX ACLs"]
+    fn staged_export_preserves_a_masked_linux_access_rule() {
+        use std::os::unix::fs::MetadataExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let output = directory.path().join("previous.mp4");
+        std::fs::write(&output, b"previous").unwrap();
+        let status = std::process::Command::new("setfacl")
+            .args(["-n", "--set=u::rw-,u:65534:rw-,g::r--,m::r--,o::---"])
+            .arg(&output)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let access = || {
+            let acl = xattr::get(&output, "system.posix_acl_access")
+                .unwrap()
+                .unwrap();
+            let mode = std::fs::metadata(&output).unwrap().mode() & 0o777;
+            (acl, mode)
+        };
+        let previous = access();
+        assert_eq!(previous.1, 0o640);
+        let stage = TemporaryExportOutput::stage(&output).unwrap();
+        std::fs::write(stage.as_ref(), b"completed").unwrap();
+        stage.publish(&output).unwrap();
+        assert_eq!(std::fs::read(&output).unwrap(), b"completed");
+        assert_eq!(access(), previous);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn staged_export_refuses_to_strip_special_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let output = directory.path().join("previous.mp4");
+        std::fs::write(&output, b"previous").unwrap();
+        let stage = TemporaryExportOutput::stage(&output).unwrap();
+        std::fs::write(stage.as_ref(), b"completed").unwrap();
+        std::fs::set_permissions(&output, std::fs::Permissions::from_mode(0o1600)).unwrap();
+        assert!(stage.publish(&output).is_err());
+        assert_eq!(std::fs::read(&output).unwrap(), b"previous");
+        assert_eq!(
+            std::fs::metadata(&output).unwrap().permissions().mode() & 0o7777,
+            0o1600
+        );
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
     }
 
     #[cfg(windows)]
